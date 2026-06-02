@@ -1,0 +1,1831 @@
+---
+title: "Análisis transcriptómico de la respuesta al estrés del retículo endoplasmático (UPR) en células HEK-293 durante la producción de virus adeno-asociados"
+author: "Maider Madariaga Pérez"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 4
+    theme: united
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 12,
+  fig.height = 8,
+  cache = TRUE 
+)
+```
+
+# 1. CARGA DE DATOS Y PREPROCESAMIENTO
+
+## 1.1. Carga de datos preprocesados
+
+```{r carga-datos}
+# Librerías
+suppressPackageStartupMessages({
+  library(data.table)
+  library(DESeq2)
+  library(pheatmap)
+  library(ggplot2)
+  library(ggrepel)
+  library(RColorBrewer)
+  library(umap)
+  library(org.Hs.eg.db)
+  library(AnnotationDbi)
+  library(clusterProfiler)
+  library(enrichplot)
+  library(dplyr)
+  library(tidyr)
+  library(ggrepel)
+  library(edgeR)
+  library(RColorBrewer)
+  library(msigdbr)
+  library(fgsea)
+  library(knitr)
+  library(kableExtra)
+  library(forcats)
+  library(stringr)
+})
+
+# Cargar matriz de conteos brutos
+counts_all <- readRDS("counts_synchronised.rds")
+
+cat("Dimensiones counts_final:", dim(counts_all), "\n")
+cat("Primeras columnas:", paste(head(colnames(counts_all), 5), collapse=", "), "\n\n")
+```
+
+## 1.2. Carga de metadatos 
+
+```{r}
+# Archivo de información de muestras
+sample_info_names<- read.table("sample_names.tsv", header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+lineas <- readLines("GSE226054_samples_info.txt")
+
+# Función auxiliar
+limpiar <- function(x) strsplit(gsub('"', '', x), "\t")[[1]][-1]
+
+# Extraer información
+info_geo <- data.frame(
+  GSM = limpiar(lineas[grep("!Sample_geo_accession", lineas)]),
+  sample_title = limpiar(lineas[grep("!Sample_title", lineas)]),
+  Linea_Celular = gsub("cell line: ", "", limpiar(lineas[grep("!Sample_characteristics_cell_line", lineas)])),
+  Estado_Transfeccion = gsub("treatment: ", "", limpiar(lineas[grep("!Sample_characteristics_transfection", lineas)])),
+  Tiempo = gsub("time: ", "", limpiar(lineas[grep("!Sample_characteristics_time", lineas)])),
+  stringsAsFactors = FALSE
+)
+
+# Unimos la info biológica a los datos sample_info_names usando 'sample_title'
+colData_completo <- merge(sample_info_names, info_geo, by = "sample_title")
+
+# Establecemos los SRR como rownames para que coincidan con las columnas de la matriz
+rownames(colData_completo) <- colData_completo$run_accession
+
+# Sincronizamos matriz y metadatos
+comunes <- intersect(colnames(counts_all), rownames(colData_completo))
+counts_final <- counts_all[, comunes]
+colData <- colData_completo[comunes, ]
+
+# Factorizar
+colData$Estado_Transfeccion <- factor(colData$Estado_Transfeccion, 
+                                     levels = c("mock", "transfected"))
+colData$Linea_Celular <- factor(colData$Linea_Celular,
+                                levels = c("cell_line_1", "cell_line_2", "cell_line_3"),
+                                labels = c("Low", "Intermediate", "High"))
+colData$Tiempo <- factor(colData$Tiempo,
+                        levels = c("0h", "4h", "24h", "48h", "72h"))
+
+cat("Distribución de muestras:\n\n")
+cat("Por línea celular:\n")
+print(table(colData$Linea_Celular))
+cat("\nPor tiempo:\n")
+print(table(colData$Tiempo))
+cat("\nPor estado:\n")
+print(table(colData$Estado_Transfeccion))
+```
+```{r}
+# Cargar anotaciones (info genes)
+annot <- read.delim("Human.GRCh38.p13.annot.tsv", 
+                    header = TRUE, sep = "\t", fill = TRUE, quote = "")
+
+brutos_df <- as.data.frame(counts_all)
+brutos_df$EnsemblGeneID <- rownames(brutos_df)
+
+brutos_anotados <- merge(annot[, c("EnsemblGeneID", "Symbol")], 
+                         brutos_df, by = "EnsemblGeneID")
+
+# Filtrar genes sin símbolo y agregar duplicados
+brutos_anotados <- brutos_anotados %>% 
+  filter(Symbol != "" & !is.na(Symbol)) %>%
+  select(-EnsemblGeneID)
+
+counts_aggregated <- aggregate(. ~ Symbol, data = brutos_anotados, FUN = sum)
+rownames(counts_aggregated) <- counts_aggregated$Symbol
+counts_aggregated <- counts_aggregated[,-1]
+
+# Filtrado baja expresion
+# Mantener genes con al menos 10 conteos en mínimo  muestras
+keep <- rowSums(counts_aggregated >= 10) >=2 
+counts_final <- counts_aggregated[keep, ]
+```
+
+```{r}
+cat("Matriz de conteos final:\n")
+cat("  - Genes   :", nrow(counts_final), "\n")
+cat("  - Muestras:", ncol(counts_final), "\n")
+head(counts_final)
+```
+
+
+
+# 2. CONTROL DE CALIDAD
+
+## 2.1. Distribución de conteos
+```{r}
+cat("- Genes antes de filtrado:", nrow(counts_all), "\n")
+cat("Tras el proceso de anotación y filtrado previo:\n")
+cat("  - Genes retenidos:", nrow(counts_final), "\n")
+cat("  - Muestras analizadas:", ncol(counts_final), "\n\n")
+
+# Normalización log10 para visualización
+dat_log <- log10(counts_final + 1)
+```
+
+
+
+
+```{r}
+colors <- brewer.pal(8, "Set3")
+par(mar = c(10, 4, 4, 2))
+
+boxplot(dat_log,
+        main = "Distribución de Conteos Normalizados log10(x+1)",
+        ylab = "log10(Counts + 1)",
+        xlab = "",
+        col = colors,
+        las = 2,
+        outline = FALSE,
+        notch = TRUE,
+        cex.axis = 0.7)
+
+mediana_total <- median(as.matrix(dat_log))
+abline(h = mediana_total, col = "red", lty = 2, lwd = 2)
+
+legend("topright",
+       legend = c("Mediana global", "Distribución por muestra"),
+       col = c("red", "lightgrey"), 
+       lty = c(2, NA),
+       pch = c(NA, 15),
+       lwd = 2,
+       cex = 0.8)
+```
+
+
+## 2.2. Análisis UMAP
+
+```{r}
+# Semilla
+set.seed(123)
+
+# UMAP
+ump <- umap(t(dat_log), n_neighbors = 15, random_state = 123)
+
+# Paleta de colores
+paleta_linea <- c("Low" = "#D95F02",
+                  "Intermediate" = "#7570B3",
+                  "High" = "#1B9E77")
+
+paleta_tiempo <- c("0h" = "#E7298A",
+                   "4h" = "#66A61E",
+                   "24h" = "#E6AB02",
+                   "48h" = "#A6761D",
+                   "72h" = "#666666")
+
+# Gráfico 1: Por línea celular
+par(mfrow = c(1, 2))
+
+plot(ump$layout,
+     main = "UMAP: Agrupamiento por Línea Celular",
+     xlab = "UMAP 1",
+     ylab = "UMAP 2",
+     pch = 19,
+     cex = 2.5,
+     col = paleta_linea[colData[colnames(dat_log), "Linea_Celular"]])
+
+grid(col = "gray80", lty = 2)
+
+legend("topright",
+       legend = names(paleta_linea),
+       col = paleta_linea,
+       pch = 19,
+       pt.cex = 2,
+       title = "Productividad")
+
+# Gráfico 2: Por tiempo
+plot(ump$layout,
+     main = "UMAP: Distribución Temporal",
+     xlab = "UMAP 1",
+     ylab = "UMAP 2",
+     pch = 19,
+     cex = 2.5,
+     col = paleta_tiempo[colData[colnames(dat_log), "Tiempo"]])
+
+grid(col = "gray80", lty = 2)
+
+legend("topright",
+       legend = names(paleta_tiempo),
+       col = paleta_tiempo,
+       pch = 19,
+       pt.cex = 2,
+       title = "Tiempo")
+
+par(mfrow = c(1, 1))
+```
+
+
+## 2.3. Heatmap de distancias
+
+```{r}
+# Calcular distancias euclídeas
+sampleDists <- dist(t(dat_log))
+sampleDistMatrix <- as.matrix(sampleDists)
+
+# Anotaciones
+annotation_col <- colData[, c("Linea_Celular", "Tiempo", "Estado_Transfeccion")]
+
+# Heatmap
+pheatmap(sampleDistMatrix,
+         clustering_distance_rows = sampleDists,
+         clustering_distance_cols = sampleDists,
+         col = colorRampPalette(rev(brewer.pal(9, "Blues")))(255),
+         annotation_col = annotation_col,
+         main = "Heatmap de Distancias Euclídeas",
+         fontsize = 7)
+```
+
+# 3. DEFINICIÓN DEL PANEL DE GENES DEL RE/UPR
+
+```{r}
+# Extracción por Gene Ontology
+
+cat("PANEL DE GENES RE/UPR\n")
+cat("═════════════════════\n\n")
+
+# A. Retículo Endoplasmático (estructura física)
+genes_RE <- AnnotationDbi::select(org.Hs.eg.db,
+                   keys = "GO:0005783",
+                   columns = "SYMBOL",
+                   keytype = "GO")$SYMBOL %>% unique()
+
+# B. Respuesta UPR (Unfolded Protein Response)
+genes_UPR <- AnnotationDbi::select(org.Hs.eg.db,
+                    keys = "GO:0030968",
+                    columns = "SYMBOL",
+                    keytype = "GO")$SYMBOL %>% unique()
+
+# C. Respuesta al estrés del RE
+genes_ER_stress <- AnnotationDbi::select(org.Hs.eg.db,
+                          keys = "GO:0034976",
+                          columns = "SYMBOL",
+                          keytype = "GO")$SYMBOL %>% unique()
+
+
+# D. Chaperonas moleculares
+genes_chaperones <- AnnotationDbi::select(org.Hs.eg.db,
+                           keys = "GO:0051082",
+                           columns = "SYMBOL",
+                           keytype = "GO")$SYMBOL %>% unique()
+
+# E. ERAD 
+genes_ERAD <- AnnotationDbi::select(org.Hs.eg.db,
+                    keys = "GO:0036503",
+                    columns = "SYMBOL",
+                    keytype = "GO")$SYMBOL %>% unique()
+
+# F. Apoptosis por estrés del RE
+genes_ER_apoptosis <- AnnotationDbi::select(org.Hs.eg.db,
+                         keys = "GO:0070059",
+                         columns = "SYMBOL",
+                         keytype = "GO")$SYMBOL %>% unique()
+
+# G. Transporte RE a Golgi
+genes_ER_to_Golgi <- AnnotationDbi::select(org.Hs.eg.db,
+                          keys = "GO:0006888",
+                          columns = "SYMBOL",
+                          keytype = "GO")$SYMBOL %>% unique()
+
+# H. Translocación de proteínas al RE
+genes_translocacion <- AnnotationDbi::select(org.Hs.eg.db,
+                         keys = "GO:0006612",
+                         columns = "SYMBOL",
+                         keytype = "GO")$SYMBOL %>% unique()
+
+# I. Glicosilación en el RE
+genes_glicosilacion <- AnnotationDbi::select(org.Hs.eg.db,
+                          keys = "GO:0006486",
+                          columns = "SYMBOL",
+                          keytype = "GO")$SYMBOL %>% unique()
+
+# H. Genes Virales (Ad5)
+genes_virales <- c("E1A", "E1B")
+
+# I. Ciclo de la Calnexina/Calreticulina
+genes_calnexina_ciclo <- AnnotationDbi::select(org.Hs.eg.db,
+                             keys = "GO:0006458", 
+                             columns = "SYMBOL",
+                             keytype = "GO")$SYMBOL %>% unique()
+
+# J. Respuesta al Proteínas mal plegadas citosólicas
+genes_HSR <- AnnotationDbi::select(org.Hs.eg.db,
+                  keys = "GO:0006986",
+                  columns = "SYMBOL",
+                  keytype = "GO")$SYMBOL %>% unique()
+
+# K. Autofagia regulada por estrés del RE
+genes_ER_autofagia <- AnnotationDbi::select(org.Hs.eg.db,
+                           keys = "GO:0006914",
+                           columns = "SYMBOL",
+                           keytype = "GO")$SYMBOL %>% unique()
+
+# Otros IDs 
+ids_interes_extra <- c("GO:0001666",  "GO:0034514", "GO:0006990", 
+                        "GO:0006467", "GO:0005789", "GO:0043555", 
+                       "GO:0043066", "GO:0006990")
+
+
+# Extraer los símbolos de estos procesos
+genes_extra <- AnnotationDbi::select(org.Hs.eg.db,
+                    keys = ids_interes_extra,
+                    columns = "SYMBOL",
+                    keytype = "GO")$SYMBOL %>% unique()
+
+# Panel completo
+panel_RE_UPR <- unique(c(genes_RE, genes_UPR, genes_ER_stress, 
+                         genes_chaperones, genes_ERAD, genes_ER_apoptosis,
+                         genes_ER_to_Golgi, genes_translocacion,
+                         genes_glicosilacion, genes_virales, genes_calnexina_ciclo,
+                         genes_HSR, genes_ER_autofagia, genes_extra))
+panel_RE_UPR <- panel_RE_UPR[!is.na(panel_RE_UPR)]
+
+cat("COMPOSICIÓN DEL PANEL:\n")
+cat("  - Genes RE (estructura):", length(genes_RE), "\n")
+cat("  - Genes UPR:", length(genes_UPR), "\n")
+cat("  - Genes estrés RE:", length(genes_ER_stress), "\n")
+cat("  - Chaperonas:", length(genes_chaperones), "\n")
+cat("  - Genes ERAD:", length(genes_ERAD), "\n")
+cat("  - Genes ER a Golgi:", length(genes_ER_to_Golgi), "\n")
+cat("  - Genes ER apoptosis:", length(genes_ER_apoptosis), "\n")
+cat("  - Genes translocación de proteinas:", length(genes_translocacion), "\n")
+cat("  - Genes glicosilación:", length(genes_glicosilacion), "\n")
+cat("  - Genes virales:", length(genes_virales), "\n")
+cat("  - Genes Calnexina:", length(genes_calnexina_ciclo), "\n")
+cat("  - Genes HSR:", length(genes_HSR), "\n")
+cat("  - Genes autofagia:", length(genes_ER_autofagia), "\n")
+cat("  - Otros genes:", length(genes_extra), "\n")
+cat("  ────────────────────────\n")
+cat("  TOTAL:", length(panel_RE_UPR), "\n\n")
+
+```
+
+
+```{r}
+# Genes UPR-RE presentes en el dataset
+panel_en_datos <- intersect(panel_RE_UPR, rownames(counts_final))
+
+cat("Genes del panel detectados en el dataset:", length(panel_en_datos), "\n")
+
+head(panel_en_datos)
+```
+
+
+# 4. ANÁLISIS DE EXPRESIÓN DIFERENCIAL (DEA)
+
+```{r}
+# Verificar diseño experimental por tiempo 
+cat("DISEÑO EXPERIMENTAL POR TIEMPO\n")
+cat("═══════════════════════════════\n\n")
+
+tiempos <- c("0h", "4h", "24h", "48h", "72h")
+
+for (tiempo in tiempos) {
+  
+  muestras_t <- rownames(colData[
+    colData$Tiempo == tiempo &
+    colData$Linea_Celular %in% c("High", "Intermediate", "Low"),
+  ])
+  
+  colData_t <- colData[muestras_t, ]
+  
+  tabla <- table(
+    droplevels(colData_t$Linea_Celular),
+    droplevels(colData_t$Estado_Transfeccion)
+  )
+  
+  cat(sprintf("%-5s | Diseño completo\n", tiempo))
+  print(tabla)
+  cat("\n")
+}
+```
+
+
+## 4.1. DEA por todos los tiempos 
+
+```{r}
+# DEA usando DESeq2 por punto temporal
+tiempos_analisis <- c("0h", "4h", "24h", "48h", "72h")
+resultados_DEA <- list()
+
+for (tiempo in tiempos_analisis) {
+  cat("TIEMPO:", tiempo, "\n")
+  cat("══════════════\n\n")
+  
+  # Selección y preparación de datos
+  muestras_t <- rownames(colData[
+    colData$Tiempo == tiempo &
+    colData$Linea_Celular %in% c("High", "Low"),
+  ])
+  
+  counts_t  <- counts_final[, muestras_t]
+  colData_t <- colData[muestras_t, ]
+  
+  # Limpiar factores para este subconjunto
+  colData_t$Linea_Celular       <- droplevels(colData_t$Linea_Celular)
+  colData_t$Estado_Transfeccion <- droplevels(colData_t$Estado_Transfeccion)
+  
+  # Construimos DESeq2
+  # El diseño es efecto línea, efecto transfección e interacción
+  dds_t <- DESeqDataSetFromMatrix(
+    countData = round(counts_t),
+    colData   = colData_t,
+    design    = ~ Linea_Celular + Estado_Transfeccion + Linea_Celular:Estado_Transfeccion
+  )
+  
+  # Filtrado por expresión mínima
+  keep_t <- filterByExpr(dds_t)
+  dds_t  <- dds_t[keep_t, ]
+  
+  # Aplicamos de DESeq
+  dds_t <- DESeq(dds_t)
+  res_names <- resultsNames(dds_t)
+  
+  cat("Coeficientes detectados:\n")
+  print(res_names)
+  
+  # Inicializar lista de resultados para este tiempo
+  res_tiempo <- list(res_names = res_names)
+  
+  # Definmos contrastes 
+  # C1: Diferencia basal (High vs Low en Mock)
+  if ("Linea_Celular_High_vs_Low" %in% res_names) {
+    res_c1 <- results(dds_t, name = "Linea_Celular_High_vs_Low", alpha = 0.01)
+    res_tiempo[["linea"]] <- as.data.frame(res_c1)
+    
+    g_upr <- intersect(rownames(res_c1), panel_en_datos)
+    n_sig <- sum(res_c1[g_upr, "pvalue"] < 0.01, na.rm = TRUE)
+    cat("C1 (Basal High vs Low):", n_sig, "genes UPR p<0.01\n")
+  }
+
+  # C2: Efecto transfección en línea LOW
+  if ("Estado_Transfeccion_transfected_vs_mock" %in% res_names) {
+    res_c2 <- results(dds_t, name = "Estado_Transfeccion_transfected_vs_mock", alpha = 0.01)
+    res_tiempo[["transfeccion_low"]] <- as.data.frame(res_c2)
+    
+    g_upr <- intersect(rownames(res_c2), panel_en_datos)
+    n_sig <- sum(res_c2[g_upr, "pvalue"] < 0.01, na.rm = TRUE)
+    cat("C2 (Transfección en Low):", n_sig, "genes UPR p<0.01\n")
+  }
+
+  # C3: Efecto transfección en línea HIGH
+  inter_name <- "Linea_CelularHigh.Estado_Transfecciontransfected"
+  if (inter_name %in% res_names) {
+    res_c3 <- results(dds_t, 
+                      contrast = list(c("Estado_Transfeccion_transfected_vs_mock", inter_name)), 
+                      alpha = 0.01)
+    res_tiempo[["transfeccion_high"]] <- as.data.frame(res_c3)
+    
+    g_upr <- intersect(rownames(res_c3), panel_en_datos)
+    n_sig <- sum(res_c3[g_upr, "pvalue"] < 0.01, na.rm = TRUE)
+    cat("C3 (Transfección en High):", n_sig, "genes UPR p<0.01\n")
+  }
+
+  # C4: INTERACCIÓN (Diferencia de respuesta entre High y Low)
+  if (inter_name %in% res_names) {
+    res_c4 <- results(dds_t, name = inter_name, alpha = 0.01)
+    res_tiempo[["interaccion"]] <- as.data.frame(res_c4)
+    
+    g_upr <- intersect(rownames(res_c4), panel_en_datos)
+    n_sig <- sum(res_c4[g_upr, "pvalue"] < 0.01, na.rm = TRUE)
+    cat("C4 (Interacción Línea x Transfección):", n_sig, "genes UPR p<0.01\n")
+  }
+
+  # Guardar y cerrar bucle
+  resultados_DEA[[tiempo]] <- res_tiempo
+  cat("\n")
+}
+```
+
+```{r}
+cat("TABLA GENES UPR\n")
+cat("---------------\n\n")
+
+tabla_genes <- data.frame()
+
+for (gene in panel_en_datos) {
+  
+  # Acumular p-valores y LFC por contraste a lo largo de los tiempos
+  p_c1  <- c()
+  p_c2  <- c()
+  p_c3  <- c()
+  p_c4  <- c()
+  lfc_c1 <- c()
+  lfc_c4 <- c()
+  
+  for (tiempo in tiempos_analisis) {
+    if (!tiempo %in% names(resultados_DEA)) next
+    
+    res_c1 <- resultados_DEA[[tiempo]][["linea"]]
+    res_c2 <- resultados_DEA[[tiempo]][["transfeccion_low"]]
+    res_c3 <- resultados_DEA[[tiempo]][["transfeccion_high"]]
+    res_c4 <- resultados_DEA[[tiempo]][["interaccion"]]
+    
+    if (!is.null(res_c1) & gene %in% rownames(res_c1)) {
+      p_c1   <- c(p_c1,  res_c1[gene, "pvalue"])
+      lfc_c1 <- c(lfc_c1, res_c1[gene, "log2FoldChange"])
+    }
+    if (!is.null(res_c2) & gene %in% rownames(res_c2))
+      p_c2 <- c(p_c2, res_c2[gene, "pvalue"])
+    if (!is.null(res_c3) & gene %in% rownames(res_c3))
+      p_c3 <- c(p_c3, res_c3[gene, "pvalue"])
+    if (!is.null(res_c4) & gene %in% rownames(res_c4)) {
+      p_c4   <- c(p_c4,  res_c4[gene, "pvalue"])
+      lfc_c4 <- c(lfc_c4, res_c4[gene, "log2FoldChange"])
+    }
+  }
+  
+  # Criterio: p < 0.01 en al menos 1 tiempo
+  sig_c1 <- any(!is.na(p_c1) & p_c1 < 0.01)
+  sig_c2 <- any(!is.na(p_c2) & p_c2 < 0.01)
+  sig_c3 <- any(!is.na(p_c3) & p_c3 < 0.01)
+  sig_c4 <- any(!is.na(p_c4) & p_c4 < 0.01)
+  
+  # Solo incluir genes significativos en algo
+  if (!any(sig_c1, sig_c2, sig_c3, sig_c4)) next
+  
+  # Dirección del gen en el estado basal (C1)
+  dir_basal <- if (length(lfc_c1) > 0) {
+    ifelse(mean(lfc_c1, na.rm=TRUE) > 0, "UP en High", "DOWN en High")
+  } else "ND"
+  
+  # Dirección de la interacción (C4)
+  dir_int <- if (length(lfc_c4) > 0) {
+    ifelse(mean(lfc_c4, na.rm=TRUE) > 0,
+           "Mayor respuesta High",
+           "Mayor respuesta Low")
+  } else "ND"
+  
+  tabla_genes <- rbind(tabla_genes, data.frame(
+    Gen                   = gene,
+    C1_Basal              = sig_c1,
+    C2_Trans_Low          = sig_c2,
+    C3_Trans_High         = sig_c3,
+    C4_Interaccion        = sig_c4,
+    N_Tiempos_C4          = sum(!is.na(p_c4) & p_c4 < 0.01),
+    LFC_medio_basal       = round(mean(lfc_c1, na.rm=TRUE), 3),
+    LFC_medio_interaccion = round(mean(lfc_c4, na.rm=TRUE), 3),
+    Direccion_Basal       = dir_basal,
+    Direccion_Interaccion = dir_int
+  ))
+}
+
+# Ordenar: primero los que tienen interacción, luego por robustez
+tabla_genes <- tabla_genes[
+  order(-tabla_genes$C4_Interaccion,
+        -tabla_genes$N_Tiempos_C4,
+        -tabla_genes$C1_Basal),
+]
+
+cat("Total genes UPR significativos:", nrow(tabla_genes), "\n\n")
+
+cat("Resumen por contraste (p<0.01 en >=1 tiempo):\n")
+cat("  C1 Diferencia basal         :", sum(tabla_genes$C1_Basal),      "\n")
+cat("  C2 Respuesta transfec. Low  :", sum(tabla_genes$C2_Trans_Low),  "\n")
+cat("  C3 Respuesta transfec. High :", sum(tabla_genes$C3_Trans_High), "\n")
+cat("  C4 Interacción :", sum(tabla_genes$C4_Interaccion),"\n\n")
+
+cat("Genes con interacción en >=2 tiempos (más robustos):\n")
+cat(sum(tabla_genes$N_Tiempos_C4 >= 2), "\n\n")
+
+print(head(tabla_genes, 20))
+
+write.csv(tabla_genes,
+          "DEA_Genes_UPR_tabla_resumen.csv",
+          row.names = FALSE)
+```
+
+
+```{r}
+# Analizamos los genes con interacción ya que son los más significativos
+# LFC en cada tiempo y si es significativo
+
+genes_con_int <- tabla_genes$Gen[tabla_genes$C4_Interaccion]
+
+if (length(genes_con_int) == 0) {
+  cat("No hay genes UPR con interacción significativa.\n")
+} else {
+  
+  cat("DETALLE DE GENES CON INTERACCIÓN\n\n")
+  cat("LFC positivo = mayor activación en High al transfectar\n")
+  cat("LFC negativo = mayor activación en Low al transfectar\n\n")
+  
+  # Construir tabla de LFC por tiempo
+  mat_detalle <- data.frame(Gen = genes_con_int)
+  
+  for (tiempo in tiempos_analisis) {
+    
+    res_c4 <- resultados_DEA[[tiempo]][["interaccion"]]
+    
+    if (is.null(res_c4)) {
+      mat_detalle[[tiempo]] <- NA
+      next
+    }
+    
+    vals <- sapply(genes_con_int, function(gene) {
+      if (!gene %in% rownames(res_c4)) return(NA)
+      
+      lfc  <- res_c4[gene, "log2FoldChange"]
+      pval <- res_c4[gene, "pvalue"]
+      
+      sig <- if (!is.na(pval)) {
+        if      (pval < 0.001) "***"
+        else if (pval < 0.01)  "**"
+        else if (pval < 0.05)  "*"
+        else                   ""
+      } else ""
+      
+      sprintf("%+.2f%s", lfc, sig)
+    })
+    
+    mat_detalle[[tiempo]] <- vals
+  }
+  
+  print(mat_detalle)
+  
+  write.csv(mat_detalle,
+            "DEA_Interaccion_LFC_por_tiempo.csv",
+            row.names = FALSE)
+  
+  cat("\n* p<0.05  ** p<0.01  *** p<0.001\n")
+  cat("LFC = log2FoldChange del contraste de interacción\n")
+}
+```
+
+# 4.1 Gráficos y tablas
+
+```{r}
+# Paleta consistente en todos los gráficos
+paleta_linea  <- c("High" = "#1B9E77", "Low" = "#D95F02")
+paleta_estado <- c("mock" = "grey60",  "transfected" = "black")
+
+# CPM-TMM normalizado para visualización
+dge_plot  <- DGEList(counts = counts_final)
+dge_plot  <- calcNormFactors(dge_plot, method = "TMM")
+cpm_plot  <- cpm(dge_plot, log = FALSE)
+```
+
+```{r}
+# GRÁFICO C1: DIFERENCIA BASAL
+# ============================
+
+# Recopilar resultados C1 de todos los tiempos
+# Para el basal usamos 0h
+
+tiempo_basal <- "0h"
+res_c1_plot  <- resultados_DEA[[tiempo_basal]][["linea"]]
+
+if (!is.null(res_c1_plot)) {
+  
+  df_c1 <- data.frame(
+    Gene      = rownames(res_c1_plot),
+    LFC       = res_c1_plot$log2FoldChange,
+    Pval      = res_c1_plot$pvalue,
+    Es_UPR    = rownames(res_c1_plot) %in% panel_en_datos
+  )
+  df_c1 <- df_c1[!is.na(df_c1$Pval), ]
+  df_c1$neglog10p <- -log10(df_c1$Pval)
+  
+  # Categorías
+  df_c1$Categoria <- "No significativo"
+  df_c1$Categoria[df_c1$Pval < 0.01 & df_c1$LFC >  1] <- "UP en High"
+  df_c1$Categoria[df_c1$Pval < 0.01 & df_c1$LFC < -1] <- "UP en Low"
+  df_c1$Categoria[df_c1$Pval < 0.01 & 
+                  abs(df_c1$LFC) <= 1]                 <- "Sig, |LFC|<=1"
+  
+  # Etiquetar genes UPR significativos
+  df_c1$Label <- ifelse(
+    df_c1$Es_UPR & df_c1$Pval < 0.01 & abs(df_c1$LFC) > 1,
+    df_c1$Gene, ""
+  )
+  
+  colores_c1 <- c(
+    "UP en High"     = "#1B9E77",
+    "UP en Low"      = "#D95F02",
+    "Sig, |LFC|<=1"  = "#7570B3",
+    "No significativo" = "grey80"
+  )
+  
+  p_c1 <- ggplot(df_c1, aes(x = LFC, y = neglog10p)) +
+    
+    # Genes UPR 
+    geom_point(data = df_c1[df_c1$Es_UPR, ],
+               aes(color = Categoria),
+               size = 3.5, alpha = 0.9, shape = 18) +
+    
+    # Líneas de referencia
+    geom_hline(yintercept = -log10(0.01),
+               linetype = "dashed", color = "grey40", linewidth = 0.5) +
+    geom_vline(xintercept = c(-1, 1),
+               linetype = "dashed", color = "grey40", linewidth = 0.5) +
+    
+    # Etiquetas solo para genes UPR significativos
+    geom_text_repel(
+      data    = df_c1[df_c1$Label != "", ],
+      aes(label = Label),
+      size          = 3.5,
+      fontface      = "bold",
+      max.overlaps  = 20,
+      box.padding   = 0.4,
+      segment.color = "grey50"
+    ) +
+    
+    scale_color_manual(values = colores_c1) +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "bottom",
+          plot.title = element_text(face = "bold")) +
+    labs(
+      title    = paste("C1: Diferencia basal High vs Low"),
+      x        = "log2 Fold Change",
+      y        = "-log10(p-valor)",
+      color    = NULL
+    )
+  
+  print(p_c1)
+  ggsave("C1_Volcano_Diferencia_Basal.png",
+         p_c1, width = 10, height = 8, dpi = 300)
+}
+```
+
+
+```{r}
+# TABLA C2: genes significativos en Low
+# ======================================
+
+tabla_c2 <- tabla_genes[tabla_genes$C2_Trans_Low == TRUE, ]
+
+# Añadir LFC de C2 por tiempo 
+for (tiempo in tiempos_analisis) {
+  col_nombre <- paste0("LFC_C2_", tiempo)
+  
+  tabla_c2[[col_nombre]] <- sapply(tabla_c2$Gen, function(gene) {
+    res <- resultados_DEA[[tiempo]][["transfeccion_low"]]
+    if (is.null(res) | !gene %in% rownames(res)) return(0)
+    round(res[gene, "log2FoldChange"], 3)
+  })
+}
+
+# Añadir p-valor mínimo de C2
+tabla_c2$P_min_C2 <- sapply(tabla_c2$Gen, function(gene) {
+  pvals <- sapply(tiempos_analisis, function(t) {
+    res <- resultados_DEA[[t]][["transfeccion_low"]]
+    if (is.null(res) | !gene %in% rownames(res)) return(0)
+    res[gene, "pvalue"]
+  })
+  signif(min(pvals, na.rm = TRUE), 3)
+})
+
+# Dirección en Low: sube o baja al transfectar
+tabla_c2$Dir_en_Low <- sapply(tabla_c2$Gen, function(gene) {
+  lfcs <- sapply(tiempos_analisis, function(t) {
+    res <- resultados_DEA[[t]][["transfeccion_low"]]
+    if (is.null(res) | !gene %in% rownames(res)) return(0)
+    res[gene, "log2FoldChange"]
+  })
+  ifelse(mean(lfcs, na.rm=TRUE) > 0, "UP en Low", "DOWN en Low")
+})
+
+# Ordenar por LFC medio descendente
+tabla_c2 <- tabla_c2[order(-tabla_c2$LFC_medio_basal), ]
+
+cat("C2: Genes UPR que responden en Low\n")
+cat("════════════════════════════════════\n\n")
+cat("Total:", nrow(tabla_c2), "genes (p<0.01 en >=1 tiempo)\n\n")
+
+cat("── Top 5 que más SUBEN en Low al transfectar ──\n")
+top5_up_c2 <- head(tabla_c2[order(
+  -sapply(tabla_c2$Gen, function(g) {
+    lfcs <- sapply(tiempos_analisis, function(t) {
+      res <- resultados_DEA[[t]][["transfeccion_low"]]
+      if (is.null(res) | !g %in% rownames(res)) return(0)
+      res[g, "log2FoldChange"]
+    })
+    mean(lfcs, na.rm=TRUE)
+  })
+), ], 5)
+
+print(top5_up_c2[, c("Gen", "P_min_C2", "Dir_en_Low",
+                      "C4_Interaccion", 
+                      grep("LFC_C2", names(top5_up_c2), value=TRUE))])
+
+cat("\n── Top 5 que más BAJAN en Low al transfectar ──\n")
+top5_down_c2 <- head(tabla_c2[order(
+  sapply(tabla_c2$Gen, function(g) {
+    lfcs <- sapply(tiempos_analisis, function(t) {
+      res <- resultados_DEA[[t]][["transfeccion_low"]]
+      if (is.null(res) | !g %in% rownames(res)) return(0)
+      res[g, "log2FoldChange"]
+    })
+    mean(lfcs, na.rm=TRUE)
+  })
+), ], 5)
+
+print(top5_down_c2[, c("Gen", "P_min_C2", "Dir_en_Low",
+                         "C4_Interaccion",
+                         grep("LFC_C2", names(top5_down_c2), value=TRUE))])
+```
+
+
+```{r}
+# Definimos los genes de interés
+genes_discusion <- c("MFSD2A", "EGR1", "ZDHHC22", "MYB", "HSPA1A", 
+                     "CHAC1", "DDR2", "DDIT4", "CTH", "MMP14")
+
+# Para que todos los gráficos midan lo mismo
+lfc_max <- 6  
+pval_max <- 60 
+
+for (t in tiempos_analisis) {
+  
+  res <- resultados_DEA[[t]][["transfeccion_low"]]
+  if (is.null(res)) next
+  
+  df_t <- as.data.frame(res)
+  df_t$Gen <- rownames(df_t)
+  df_t <- df_t[!is.na(df_t$pvalue), ]
+  
+  # Preparar categorías y etiquetas
+  df_t <- df_t %>%
+    mutate(
+      neglog10p = -log10(pvalue),
+      Es_UPR    = Gen %in% panel_en_datos,
+      Estado = case_when(
+        pvalue < 0.01 & log2FoldChange > 0.5  ~ "Sube (UP)",
+        pvalue < 0.01 & log2FoldChange < -0.5 ~ "Baja (DOWN)",
+        TRUE ~ "No significativo"
+      ),
+      # Definir etiquetas
+      Label = ifelse(Estado != "No significativo" & 
+                     (Gen %in% genes_discusion | abs(log2FoldChange) > 2.5), Gen, "")
+    )
+  
+  # Crear el gráfico
+  p <- ggplot(df_t, aes(x = log2FoldChange, y = neglog10p)) +
+    geom_point(aes(color = Estado), alpha = 0.3, size = 1.2) +
+    geom_point(data = df_t[df_t$Es_UPR, ], aes(color = Estado), 
+               size = 4, alpha = 0.9, shape = 18) +
+    
+    # Líneas de umbral
+    geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed", alpha = 0.5) +
+    geom_hline(yintercept = -log10(0.01), linetype = "dashed", alpha = 0.5) +
+    
+    # Etiquetas (solo en puntos de color)
+    geom_text_repel(aes(label = Label), color = "black", size = 4.5, 
+                    fontface = "bold", max.overlaps = Inf, box.padding = 0.6) +
+    
+    # FIJAR EJES: Esto hace que todos los gráficos sean idénticos en tamaño y posición
+    coord_cartesian(xlim = c(-lfc_max, lfc_max), ylim = c(0, pval_max)) +
+    
+    scale_color_manual(values = c("Sube (UP)" = "#E41A1C", 
+                                  "No significativo" = "grey80", 
+                                  "Baja (DOWN)" = "#377EB8")) +
+    theme_minimal(base_size = 14) +
+    labs(title = paste("Respuesta Transfección Low - Tiempo:", t),
+         subtitle = "Destacados: Genes Top 5 UP/DOWN y Panel UPR (diamantes)",
+         x = "Log2 Fold Change", y = "-Log10 P-valor") +
+    theme(legend.position = "bottom", plot.title = element_text(face="bold"))
+
+  # Guardar con dimensiones idénticas
+  ggsave(paste0("C2_Volcano_Low_Individual_", t, ".png"), p, width = 10, height = 8, dpi = 300)
+  
+  # Imprimir 
+  print(p)
+}
+```
+
+
+
+```{r}
+# TABLA C3: genes significativos en High
+# ======================================
+
+tabla_c3 <- tabla_genes[tabla_genes$C3_Trans_High == TRUE, ]
+
+# Añadir LFC de C3 por tiempo
+for (tiempo in tiempos_analisis) {
+  col_nombre <- paste0("LFC_C3_", tiempo)
+  
+  tabla_c3[[col_nombre]] <- sapply(tabla_c3$Gen, function(gene) {
+    res <- resultados_DEA[[tiempo]][["transfeccion_high"]]
+    if (is.null(res) | !gene %in% rownames(res)) return(0)
+    round(res[gene, "log2FoldChange"], 3)
+  })
+}
+
+# Añadir p-valor mínimo de C3
+tabla_c3$P_min_C3 <- sapply(tabla_c3$Gen, function(gene) {
+  pvals <- sapply(tiempos_analisis, function(t) {
+    res <- resultados_DEA[[t]][["transfeccion_high"]]
+    if (is.null(res) | !gene %in% rownames(res)) return(0)
+    res[gene, "pvalue"]
+  })
+  signif(min(pvals, na.rm = TRUE), 3)
+})
+
+# Dirección en High
+tabla_c3$Dir_en_High <- sapply(tabla_c3$Gen, function(gene) {
+  lfcs <- sapply(tiempos_analisis, function(t) {
+    res <- resultados_DEA[[t]][["transfeccion_high"]]
+    if (is.null(res) | !gene %in% rownames(res)) return(0)
+    res[gene, "log2FoldChange"]
+  })
+  ifelse(mean(lfcs, na.rm=TRUE) > 0, "UP en High", "DOWN en High")
+})
+
+tabla_c3 <- tabla_c3[order(-tabla_c3$LFC_medio_basal), ]
+
+
+cat("C3: Genes UPR que responden en High\n")
+cat("════════════════════════════════════\n\n")
+cat("Total:", nrow(tabla_c3), "genes (p<0.01 en >=1 tiempo)\n\n")
+
+cat("── Top 5 que más SUBEN en High al transfectar ──\n")
+top5_up_c3 <- head(tabla_c3[order(
+  -sapply(tabla_c3$Gen, function(g) {
+    lfcs <- sapply(tiempos_analisis, function(t) {
+      res <- resultados_DEA[[t]][["transfeccion_high"]]
+      if (is.null(res) | !g %in% rownames(res)) return(0)
+      res[g, "log2FoldChange"]
+    })
+    mean(lfcs, na.rm=TRUE)
+  })
+), ], 5)
+
+print(top5_up_c3[, c("Gen", "P_min_C3", "Dir_en_High",
+                      "C4_Interaccion",
+                      grep("LFC_C3", names(top5_up_c3), value=TRUE))])
+
+cat("\n── Top 5 que más BAJAN en High al transfectar ──\n")
+top5_down_c3 <- head(tabla_c3[order(
+  sapply(tabla_c3$Gen, function(g) {
+    lfcs <- sapply(tiempos_analisis, function(t) {
+      res <- resultados_DEA[[t]][["transfeccion_high"]]
+      if (is.null(res) | !g %in% rownames(res)) return(NA)
+      res[g, "log2FoldChange"]
+    })
+    mean(lfcs, na.rm=TRUE)
+  })
+), ], 5)
+
+print(top5_down_c3[, c("Gen", "P_min_C3", "Dir_en_High",
+                         "C4_Interaccion",
+                         grep("LFC_C3", names(top5_down_c3), value=TRUE))])
+```
+
+
+```{r}
+# Definimos los genes de interés para High
+genes_discusion_high <- c(top5_up_c3$Gen, top5_down_c3$Gen)
+
+# Límites 
+lfc_max <- 6  
+pval_max <- 60 
+
+for (t in tiempos_analisis) {
+  
+  # Extraer resultados de transfeccion_high
+  res <- resultados_DEA[[t]][["transfeccion_high"]]
+  if (is.null(res)) next
+  
+  df_t <- as.data.frame(res)
+  df_t$Gen <- rownames(df_t)
+  df_t <- df_t[!is.na(df_t$pvalue), ]
+  
+  # Preparar categorías y etiquetas
+  df_t <- df_t %>%
+    mutate(
+      neglog10p = -log10(pvalue),
+      Es_UPR    = Gen %in% panel_en_datos,
+      Estado = case_when(
+        pvalue < 0.01 & log2FoldChange > 0.5  ~ "Sube (UP)",
+        pvalue < 0.01 & log2FoldChange < -0.5 ~ "Baja (DOWN)",
+        TRUE ~ "No significativo"
+      ),
+      # Etiquetado: Solo si es significativo y está en el Top 5 o es extremo
+      Label = ifelse(Estado != "No significativo" & 
+                     (Gen %in% genes_discusion_high | abs(log2FoldChange) > 2.5), Gen, "")
+    )
+  
+  # Crear el gráfico
+  p <- ggplot(df_t, aes(x = log2FoldChange, y = neglog10p)) +
+    # Puntos generales
+    geom_point(aes(color = Estado), alpha = 0.3, size = 1.2) +
+    # Resaltar genes del panel UPR (Diamantes)
+    geom_point(data = df_t[df_t$Es_UPR, ], aes(color = Estado), 
+               size = 4, alpha = 0.9, shape = 18) +
+    
+    # Líneas de umbral
+    geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed", alpha = 0.5) +
+    geom_hline(yintercept = -log10(0.01), linetype = "dashed", alpha = 0.5) +
+    
+    # Etiquetas profesionales
+    geom_text_repel(aes(label = Label), color = "black", size = 4.5, 
+                    fontface = "bold", max.overlaps = Inf, box.padding = 0.6) +
+    
+    # ejes
+    coord_cartesian(xlim = c(-lfc_max, lfc_max), ylim = c(0, pval_max)) +
+    
+    # Colores idénticos a Low: Rojo para UP, Azul para DOWN
+    scale_color_manual(values = c("Sube (UP)" = "#E41A1C", 
+                                  "No significativo" = "grey80", 
+                                  "Baja (DOWN)" = "#377EB8")) +
+    
+    theme_minimal(base_size = 14) +
+    labs(title = paste("Respuesta Transfección High - Tiempo:", t),
+         subtitle = "Destacados: Genes Top 5 UP/DOWN y Panel UPR (diamantes)",
+         x = "Log2 Fold Change", y = "-Log10 P-valor") +
+    theme(legend.position = "bottom", plot.title = element_text(face="bold"))
+
+  # Guardar
+  ggsave(paste0("C3_Volcano_High_Individual_", t, ".png"), p, width = 10, height = 8, dpi = 300)
+  
+  # Imprimir
+  print(p)
+}
+```
+ 
+
+```{r}
+# Heatmap de LFC de interacción
+# =============================
+library(pheatmap)
+
+genes_int <- tabla_genes$Gen[tabla_genes$C4_Interaccion]
+
+# Construir matriz de LFC
+mat_lfc <- matrix(NA,
+                  nrow = length(genes_int),
+                  ncol = length(tiempos_analisis),
+                  dimnames = list(genes_int, tiempos_analisis))
+
+mat_sig <- matrix("",
+                  nrow = length(genes_int),
+                  ncol = length(tiempos_analisis),
+                  dimnames = list(genes_int, tiempos_analisis))
+
+for (tiempo in tiempos_analisis) {
+  res_int <- resultados_DEA[[tiempo]][["interaccion"]]
+  if (is.null(res_int)) next
+  
+  genes_disp <- intersect(genes_int, rownames(res_int))
+  for (gene in genes_disp) {
+    mat_lfc[gene, tiempo] <- res_int[gene, "log2FoldChange"]
+    pval <- res_int[gene, "pvalue"]
+    if (!is.na(pval)) {
+      mat_sig[gene, tiempo] <- ifelse(pval < 0.001, "***",
+                                ifelse(pval < 0.01,  "**",
+                                ifelse(pval < 0.05,  "*", "")))
+    }
+  }
+}
+
+# Reemplazar NA por 0 para el heatmap
+mat_plot <- mat_lfc
+mat_plot[is.na(mat_plot)] <- 0
+
+# Escala simétrica
+lfc_max <- max(abs(mat_plot), na.rm = TRUE)
+breaks  <- seq(-lfc_max, lfc_max, length.out = 101)
+
+# Anotación: dirección de la interacción
+dir_genes <- tabla_genes$Direccion_Interaccion[
+  match(genes_int, tabla_genes$Gen)
+]
+annot_row <- data.frame(
+  Direccion = factor(dir_genes),
+  row.names = genes_int
+)
+ann_colors <- list(
+  Direccion = c("Mayor respuesta High" = "#1B9E77",
+                "Mayor respuesta Low"  = "#D95F02")
+)
+
+png("C4_Heatmap_LFC.png",
+    width = 10, height = 14, units = "in", res = 300)
+pheatmap(mat_plot,
+         color             = colorRampPalette(c("#D95F02","white","#1B9E77"))(100),
+         breaks            = breaks,
+         display_numbers   = mat_sig,
+         number_color      = "black",
+         fontsize_number   = 8,
+         annotation_row    = annot_row,
+         annotation_colors = ann_colors,
+         cluster_cols      = FALSE,
+         cluster_rows      = TRUE,
+         cutree_rows       = 2,
+         fontsize_row      = 8,
+         fontsize_col      = 11,
+         main              = "C4: LFC de interacción por tiempo\nVerde = mayor activación en High | * p<0.05  ** p<0.01  *** p<0.001",
+         border_color      = "grey90")
+dev.off()
+
+```
+```{r}
+# Identificar los 50 genes de interacción más significativos
+# Obtenemos los genes que tienen interacción
+genes_int_all <- tabla_genes$Gen[tabla_genes$C4_Interaccion]
+
+# Extraemos el p-valor mínimo para cada gen en los tiempos analizados
+pvals_min <- sapply(genes_int_all, function(g) {
+  p_tiempos <- sapply(tiempos_analisis, function(t) {
+    res <- resultados_DEA[[t]][["interaccion"]]
+    if (g %in% rownames(res)) return(res[g, "pvalue"]) else return(NA)
+  })
+  min(p_tiempos, na.rm = TRUE)
+})
+
+# Seleccionamos los 50 con el p-valor más pequeño
+genes_int_50 <- names(sort(pvals_min))[1:50]
+
+# Construir matriz de LFC solo para 50
+mat_lfc <- matrix(NA,
+                  nrow = length(genes_int_50),
+                  ncol = length(tiempos_analisis),
+                  dimnames = list(genes_int_50, tiempos_analisis))
+
+mat_sig <- matrix("",
+                  nrow = length(genes_int_50),
+                  ncol = length(tiempos_analisis),
+                  dimnames = list(genes_int_50, tiempos_analisis))
+
+for (tiempo in tiempos_analisis) {
+  res_int <- resultados_DEA[[tiempo]][["interaccion"]]
+  if (is.null(res_int)) next
+  
+  genes_disp <- intersect(genes_int_50, rownames(res_int))
+  for (gene in genes_disp) {
+    mat_lfc[gene, tiempo] <- res_int[gene, "log2FoldChange"]
+    pval <- res_int[gene, "pvalue"]
+    if (!is.na(pval)) {
+      mat_sig[gene, tiempo] <- ifelse(pval < 0.001, "***",
+                                ifelse(pval < 0.01,  "**",
+                                ifelse(pval < 0.05,  "*", "")))
+    }
+  }
+}
+
+mat_plot <- mat_lfc
+mat_plot[is.na(mat_plot)] <- 0
+
+# Preparar anotaciones para los 50 seleccionados
+annot_row <- data.frame(
+  Direccion = factor(tabla_genes$Direccion_Interaccion[match(genes_int_50, tabla_genes$Gen)]),
+  row.names = genes_int_50
+)
+
+# Dibujar el Heatmap de 50 genes
+png("C4_Heatmap_Top50_Significativos.png",
+    width = 9, height = 11, units = "in", res = 300)
+
+pheatmap(mat_plot,
+         color             = colorRampPalette(c("#D95F02","white","#1B9E77"))(100),
+         breaks            = seq(-max(abs(mat_plot)), max(abs(mat_plot)), length.out = 101),
+         display_numbers   = mat_sig,
+         number_color      = "black",
+         fontsize_number   = 9,
+         annotation_row    = annot_row,
+         annotation_colors = ann_colors,
+         cluster_cols      = FALSE,
+         cluster_rows      = TRUE,
+         cutree_rows       = 2, # Mantenemos los 2 grupos biológicos
+         fontsize_row      = 9,
+         fontsize_col      = 12,
+         main              = "Top 50 Genes de Interacción (C4) por Significancia\nVerde: Mayor respuesta en High | Naranja: Mayor respuesta en Low",
+         border_color      = "grey90")
+dev.off()
+```
+
+
+
+```{r}
+# Grafico barras genes TOP con iteraccion
+
+# Genes más importates de C4 
+genes_c4 <- c("CANX", "HERPUD1", "VCP", "ERP29", "SSR4",
+              "SEC11A", "SRD5A3", "DNAJC10", "NPM1")
+
+# Quedarnos solo con los que están en el dataset
+genes_c4 <- intersect(genes_c4, rownames(cpm_plot))
+
+tiempos_todos <- c("0h", "24h", "48h", "72h")
+
+# Preparar datos: media y SEM por grupo
+df_op1 <- data.frame()
+
+for (gene in genes_c4) {
+  for (linea in c("High", "Low")) {
+    for (estado in c("mock", "transfected")) {
+      for (tiempo in tiempos_todos) {
+        
+        muestras <- rownames(colData[
+          colData$Tiempo              == tiempo &
+          colData$Linea_Celular       == linea &
+          colData$Estado_Transfeccion == estado,
+        ])
+        if (length(muestras) == 0) next
+        
+        vals <- cpm_plot[gene, muestras]
+        df_op1 <- rbind(df_op1, data.frame(
+          Gen    = gene,
+          Linea  = linea,
+          Estado = factor(estado,
+                          levels = c("mock", "transfected"),
+                          labels = c("Mock", "Transfected")),
+          Tiempo = factor(tiempo, levels = tiempos_todos),
+          Media  = mean(vals),
+          SEM    = sd(vals) / sqrt(length(vals)),
+          n      = length(vals)
+        ))
+      }
+    }
+  }
+}
+
+df_op1$Gen      <- factor(df_op1$Gen, levels = genes_c4)
+df_op1$Condicion <- paste(df_op1$Linea, df_op1$Estado, sep = "_")
+
+# Asteriscos de C4
+sig_op1 <- data.frame()
+for (gene in genes_c4) {
+  for (tiempo in tiempos_analisis) {
+    res_int <- resultados_DEA[[tiempo]][["interaccion"]]
+    if (is.null(res_int) | !gene %in% rownames(res_int)) next
+    pval <- res_int[gene, "pvalue"]
+    if (is.na(pval) | pval >= 0.05) next
+    y_pos <- max(df_op1$Media[df_op1$Gen == gene &
+                               df_op1$Tiempo == tiempo] +
+                 df_op1$SEM[df_op1$Gen == gene &
+                             df_op1$Tiempo == tiempo],
+                 na.rm = TRUE) * 1.15
+    sig_op1 <- rbind(sig_op1, data.frame(
+      Gen    = factor(gene, levels = genes_c4),
+      Tiempo = factor(tiempo, levels = tiempos_todos),
+      y_pos  = y_pos,
+      Sig    = ifelse(pval < 0.001, "***",
+              ifelse(pval < 0.01,  "**", "*"))
+    ))
+  }
+}
+
+p_op1 <- ggplot(df_op1,
+       aes(x = Tiempo, y = Media,
+           color = Linea, linetype = Estado, group = Condicion)) +
+  geom_ribbon(aes(ymin = Media - SEM, ymax = Media + SEM, fill = Linea),
+              alpha = 0.1, color = NA) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3) +
+  geom_point(data = df_op1[df_op1$n == 1, ],
+             size = 3, shape = 1, stroke = 1.5) +
+  {if (nrow(sig_op1) > 0)
+    geom_text(data = sig_op1,
+              aes(x = Tiempo, y = y_pos, label = Sig,
+                  group = NULL, linetype = NULL, color = NULL),
+              color = "black", size = 4.5, fontface = "bold",
+              show.legend = FALSE)} +
+  facet_wrap(~ Gen, scales = "free_y", ncol = 3) +
+  scale_color_manual(values = c("High" = "#1B9E77", "Low" = "#D95F02")) +
+  scale_fill_manual(values  = c("High" = "#1B9E77", "Low" = "#D95F02"),
+                    guide   = "none") +
+  scale_linetype_manual(values = c("Mock" = "dashed",
+                                   "Transfected" = "solid")) +
+  theme_bw(base_size = 11) +
+  theme(strip.background = element_rect(fill = "white"),
+        strip.text       = element_text(face = "bold"),
+        axis.text.x      = element_text(angle = 45, hjust = 1),
+        legend.position  = "bottom") +
+  labs(title    = "C4: Dinámica temporal de genes con interacción significativa",
+       subtitle = "CPM-TMM | Media ± SEM | * p<0.05  ** p<0.01  *** p<0.001 (interacción)",
+       x = "Tiempo", y = "CPM (TMM)", color = "Línea", linetype = "Estado")
+
+print(p_op1)
+ggsave("C4_Opcion1_Puntos_Temporales.png", p_op1,
+       width = 14, height = ceiling(length(genes_c4)/3)*4+2, dpi = 300)
+```
+
+# 5. ANÁLISIS DE ENRIQUECIMIENTO FUNCIONAL
+```{r}
+# Dos aproximaciones complementarias:
+# ORA 
+# GSEA 
+
+# Genes con interacción significativa (C4)
+genes_c4 <- tabla_genes$Gen[tabla_genes$C4_Interaccion == TRUE]
+cat("Genes C4 disponibles:", length(genes_c4), "\n\n")
+
+# Separar por dirección
+genes_c4_high <- tabla_genes$Gen[
+  tabla_genes$C4_Interaccion &
+  tabla_genes$Direccion_Interaccion == "Mayor respuesta High"
+]
+genes_c4_low <- tabla_genes$Gen[
+  tabla_genes$C4_Interaccion &
+  tabla_genes$Direccion_Interaccion == "Mayor respuesta Low"
+]
+
+cat("Genes con mayor respuesta en High:", length(genes_c4_high), "\n")
+cat("Genes con mayor respuesta en Low :", length(genes_c4_low),  "\n\n")
+```
+
+```{r}
+# Convertir genes C4 a Entrez
+genes_c4_entrez <- bitr(
+  genes_c4,
+  fromType = "SYMBOL",
+  toType   = "ENTREZID",
+  OrgDb    = org.Hs.eg.db
+)
+
+cat("Genes C4 convertidos a Entrez:\n")
+cat("  Entrada:", length(genes_c4), "símbolos\n")
+cat("  Salida :", nrow(genes_c4_entrez), "con Entrez ID\n")
+cat("  Sin mapear:", length(genes_c4) - nrow(genes_c4_entrez), "\n\n")
+
+# Convertir el panel UPR completo 
+panel_entrez <- bitr(
+  panel_en_datos,
+  fromType = "SYMBOL",
+  toType   = "ENTREZID",
+  OrgDb    = org.Hs.eg.db
+)
+
+cat("Panel UPR completo convertido:\n")
+cat("  Entrada:", length(panel_en_datos), "símbolos\n")
+cat("  Salida :", nrow(panel_entrez), "con Entrez ID\n\n")
+
+# Vectores de IDs
+entrez_c4       <- genes_c4_entrez$ENTREZID
+entrez_universo <- panel_entrez$ENTREZID
+```
+
+# 5.1. ORA 
+```{r}
+# ORA CON GENE ONTOLOGY
+# ======================
+cat("ORA: GENE ONTOLOGY\n\n")
+
+# GO Biological Process
+ego_bp <- enrichGO(
+  gene          = entrez_c4,
+  universe      = entrez_universo,
+  OrgDb         = org.Hs.eg.db,
+  ont           = "BP",           
+  pAdjustMethod = "BH",
+  pvalueCutoff  = 0.1,
+  qvalueCutoff  = 0.1,
+  readable      = TRUE            
+)
+
+cat("Términos GO-BP significativos:", nrow(ego_bp), "\n\n")
+
+if (nrow(ego_bp) > 0) {
+  cat("Top 10 términos GO-BP:\n")
+  print(head(ego_bp@result[, c("Description", "GeneRatio",
+                                "BgRatio", "pvalue",
+                                "p.adjust", "geneID")], 10))
+}
+
+# GO Molecular Function
+ego_mf <- enrichGO(
+  gene          = entrez_c4,
+  universe      = entrez_universo,
+  OrgDb         = org.Hs.eg.db,
+  ont           = "MF",
+  pAdjustMethod = "BH",
+  pvalueCutoff  = 0.1,
+  qvalueCutoff  = 0.1,
+  readable      = TRUE
+)
+
+cat("\nTérminos GO-MF significativos:", nrow(ego_mf), "\n")
+if (nrow(ego_mf) > 0) {
+  cat("Top 10 términos GO-MF:\n")
+  print(head(ego_mf@result[, c("Description", "GeneRatio",
+                                "BgRatio", "pvalue",
+                                "p.adjust", "geneID")], 10))
+}
+```
+
+
+```{r}
+# GRÁFICO ORA GO-BP
+# ==================
+
+df_plot <- as.data.frame(ego_bp@result)
+df_plot <- df_plot[order(df_plot$pvalue), ]
+df_plot_top15 <- head(df_plot, 15)
+df_plot_top15$Description <- str_wrap(df_plot_top15$Description, width = 40)
+
+df_plot_top15$Description <- factor(
+  df_plot_top15$Description,
+  levels = rev(df_plot_top15$Description)
+)
+
+df_plot_top15$Ratio <- sapply(df_plot_top15$GeneRatio, function(x) {
+  partes <- strsplit(x, "/")[[1]]
+  as.numeric(partes[1]) / as.numeric(partes[2])
+})
+
+df_plot_top15$Significancia <- ifelse(df_plot_top15$p.adjust < 0.05, 
+                                      "Ajustada (padj < 0.05)", 
+                                      "Nominal (p < 0.05)")
+
+# Grafico
+p_go_bp <- ggplot(df_plot_top15, 
+                  aes(x     = Ratio, 
+                      y     = Description, 
+                      fill  = pvalue, 
+                      size  = Count, 
+                      shape = Significancia)) +
+  geom_point(color = "grey30", stroke = 0.8) +
+  scale_fill_gradient(
+    low  = "#1B9E77", 
+    high = "#D95F02", 
+    name = "p-valor nominal",
+    trans = "log10" 
+  ) +
+  scale_size_continuous(range = c(5, 12), name = "Nº de genes") +
+  scale_shape_manual(
+    values = c("Ajustada (padj < 0.05)" = 21, "Nominal (p < 0.05)" = 24),
+    name   = "Significancia"
+  ) +
+  # Eje x
+  scale_x_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(0, 0.20),
+    breaks = seq(0, 0.20, 0.05)
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    # Ajustamos el interlineado 
+    axis.text.y      = element_text(size = 14, face = "bold", color = "black", lineheight = 0.9),
+    legend.position  = "right",
+    plot.margin      = margin(10, 10, 10, 40) 
+  ) +
+  labs(
+    title    = "Enriquecimiento GO: Biological Process",
+    subtitle = "Genes de Interacción C4 (Persistentes)",
+    x        = "Gene Ratio (%)",
+    y        = NULL
+  )
+
+# Guardar
+ggsave("GO_BP_Final.png", p_go_bp, 
+       width = 16, height = 12, dpi = 300, bg = "white")
+```
+
+```{r}
+# GRÁFICO ORA GO-MF
+# =================
+
+# Datos
+df_mf <- as.data.frame(ego_mf@result)
+df_mf <- df_mf[order(df_mf$pvalue), ]
+df_mf_top10 <- head(df_mf, 10)
+
+# Saltos de lines
+df_mf_top10$Description <- str_wrap(df_mf_top10$Description, width = 45)
+
+df_mf_top10$Description <- factor(
+  df_mf_top10$Description,
+  levels = rev(df_mf_top10$Description)
+)
+
+df_mf_top10$Ratio <- sapply(df_mf_top10$GeneRatio, function(x) {
+  partes <- strsplit(x, "/")[[1]]
+  as.numeric(partes[1]) / as.numeric(partes[2])
+})
+
+df_mf_top10$Significancia <- ifelse(df_mf_top10$p.adjust < 0.05, 
+                                     "Ajustada (padj < 0.05)", 
+                                     "Nominal (p < 0.05)")
+
+# Grafico
+p_go_mf <- ggplot(df_mf_top10, 
+                  aes(x     = Ratio, 
+                      y     = Description, 
+                      fill  = pvalue, 
+                      size  = Count, 
+                      shape = Significancia)) +
+  geom_point(color = "black", stroke = 0.8) +
+  scale_fill_gradient(
+    low  = "#1B9E77", 
+    high = "#D95F02", 
+    name = "p-valor nominal",
+    trans = "log10"
+  ) +
+  scale_size_continuous(range = c(6, 12), name = "Nº de genes") +
+  scale_shape_manual(
+    values = c("Ajustada (padj < 0.05)" = 21, "Nominal (p < 0.05)" = 24),
+    name   = "Significancia"
+  ) +
+
+  scale_x_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(0, 0.30), 
+    breaks = seq(0, 0.30, 0.05),
+    expand = expansion(mult = c(0.02, 0.05))
+  ) +
+  
+  theme_bw(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    axis.text.y      = element_text(size = 16, face = "bold", color = "black", lineheight = 0.9),
+    legend.position  = "right",
+    plot.margin      = margin(15, 20, 15, 15) 
+  ) +
+  
+  guides(
+    fill = guide_colorbar(order = 1),
+    shape = guide_legend(override.aes = list(size = 5, fill = "grey50"), order = 2)
+  ) +
+  
+  labs(
+    title    = "Enriquecimiento GO: Molecular Function",
+    subtitle = "Análisis de Interacción C4. Círculo: padj < 0.05 | Triángulo: p-valor < 0.05",
+    x        = "Gene Ratio (%)",
+    y        = NULL
+  )
+
+# Guardar
+ggsave("GO_MF_Final.png", p_go_mf, 
+       width = 16, height = 11, dpi = 300, bg = "white")
+```
+
+
+```{r}
+cat("\nTérminos GO-MF significativos:", nrow(ego_mf), "\n")
+if (nrow(ego_mf) > 0) {
+  cat("Top 10 términos GO-MF:\n")
+  print(head(ego_mf@result[, c("Description", "GeneRatio",
+                                "BgRatio", "pvalue",
+                                "p.adjust", "geneID")], 10))
+}
+```
+
+
+```{r}
+# ORA CON KEGG 
+
+ekegg <- enrichKEGG(
+  gene          = entrez_c4,
+  organism      = "hsa",          
+  universe      = entrez_universo,
+  pAdjustMethod = "BH",
+  pvalueCutoff  = 1, 
+  qvalueCutoff  = 1 
+)
+
+# Convertir a formato legible 
+ekegg_readable <- setReadable(ekegg, 
+                                OrgDb   = org.Hs.eg.db, 
+                                keyType = "ENTREZID")
+
+# Extraer la tabla y ordenar por p-valor nominal
+res_kegg <- as.data.frame(ekegg_readable@result)
+res_kegg <- res_kegg[order(res_kegg$pvalue), ] 
+
+# Ls 10 mejores
+top10_kegg <- head(res_kegg, 10)
+
+if (nrow(top10_kegg) > 0) {
+  cat("Las 10 rutas con menor p-valor nominal:\n")
+  print(top10_kegg[, c("Description", "GeneRatio", "pvalue", "p.adjust", "geneID")])
+} else {
+  cat("No se encontraron datos.\n")
+}
+```
+
+```{r}
+# GRÁFICO KEGG 
+#=================
+
+# Preparación de los datos
+df_kegg <- as.data.frame(ekegg_readable@result)
+df_kegg <- df_kegg[order(df_kegg$pvalue), ]
+df_kegg_top <- head(df_kegg, 10)
+
+df_kegg_top$Description <- str_wrap(df_kegg_top$Description, width = 45)
+
+df_kegg_top$Description <- factor(
+  df_kegg_top$Description,
+  levels = rev(df_kegg_top$Description)
+)
+
+df_kegg_top$Ratio <- sapply(df_kegg_top$GeneRatio, function(x) {
+  partes <- strsplit(x, "/")[[1]]
+  as.numeric(partes[1]) / as.numeric(partes[2])
+})
+
+df_kegg_top$Significancia <- ifelse(df_kegg_top$p.adjust < 0.05, 
+                                     "Ajustada (padj < 0.05)", 
+                                     "Nominal (p < 0.05)")
+
+# Gráfico
+p_kegg <- ggplot(df_kegg_top, 
+                  aes(x     = Ratio, 
+                      y     = Description, 
+                      fill  = pvalue, 
+                      size  = Count, 
+                      shape = Significancia)) +
+  # Usamos color negro para el borde
+  geom_point(color = "black", stroke = 0.8) +
+  
+  scale_fill_gradient(
+    low  = "#1B9E77", 
+    high = "#D95F02", 
+    name = "p-valor nominal",
+    trans = "log10"
+  ) +
+  scale_size_continuous(range = c(6, 12), name = "Nº de genes") +
+  scale_shape_manual(
+    values = c("Ajustada (padj < 0.05)" = 21, "Nominal (p < 0.05)" = 24),
+    name   = "Significancia"
+  ) +
+  
+  # EjeX
+  scale_x_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(0, 0.20), 
+    breaks = seq(0, 0.20, 0.05),
+    expand = expansion(mult = c(0.02, 0.05))
+  ) +
+  
+  theme_bw(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    axis.text.y      = element_text(size = 14, face = "bold", color = "black", lineheight = 0.85),
+    legend.position  = "right",
+    plot.margin      = margin(15, 20, 15, 15)
+  ) +
+  
+  # Guías para que la leyenda se vea clara
+  guides(
+    fill = guide_colorbar(order = 1),
+    shape = guide_legend(override.aes = list(size = 5, fill = "grey50"), order = 2)
+  ) +
+  
+  labs(
+    title    = "Enriquecimiento: KEGG Pathways",
+    subtitle = "Genes de Interacción C4 (Persistentes)",
+    x        = "Gene Ratio (%)",
+    y        = NULL
+  )
+
+# Guardar
+ggsave("Enriquecimiento_KEGG.png", p_kegg, 
+       width = 16, height = 10, dpi = 300, bg = "white")
+```
+
+
+# 5.2. GSEA 
+
+```{r}
+# Preparar Gene Sets Hallmark
+hallmark <- msigdbr(species = "Homo sapiens", category = "H")
+hallmark_list <- split(hallmark$gene_symbol, hallmark$gs_name)
+
+# Función Signal2Noise
+s2n_fun <- function(mat, gr_A, gr_B) {
+  s2n <- (rowMeans(mat[, gr_A]) - rowMeans(mat[, gr_B])) / (apply(mat[, gr_A], 1, sd) + apply(mat[, gr_B], 1, sd))
+  s2n[is.na(s2n) | is.infinite(s2n)] <- 0
+  sort(s2n, decreasing = TRUE)
+}
+
+tiempos <- c("0h", "4h", "24h", "48h", "72h")
+resultados_gsea <- list()
+
+for (t in tiempos) {
+  m_HP <- rownames(colData[colData$Tiempo == t & colData$Linea_Celular == "High" & colData$Estado_Transfeccion == "transfected", ])
+  m_LP <- rownames(colData[colData$Tiempo == t & colData$Linea_Celular == "Low" & colData$Estado_Transfeccion == "transfected", ])
+  
+  if (length(m_HP) >= 2 & length(m_LP) >= 2) {
+    ranks <- s2n_fun(cpm_plot, m_HP, m_LP)
+    set.seed(42)
+    resultados_gsea[[t]] <- fgsea(pathways = hallmark_list, stats = ranks, nPermSimple = 10000)
+    cat("  Finalizado GSEA para:", t, "\n")
+  }
+}
+```
+
+```{r}
+# Unimos todos los tiempos en un solo data frame
+gsea_full <- bind_rows(lapply(resultados_gsea, as.data.frame), .id = "Tiempo")
+
+# aplanamos columna con leadingEdge
+# Convertimos la lista de genes en un texto separado por "/" o ","
+gsea_full_ready <- gsea_full %>%
+  mutate(leadingEdge = sapply(leadingEdge, function(x) paste(x, collapse = "/")))
+
+write.csv(gsea_full_ready, "GSEA_Hallmark_Temporal.csv", row.names = FALSE)
+```
+
+```{r}
+# Filtrar los 5resultados más impactantes por tiempo según el valor absoluto de NES
+tabla_relevante <- gsea_full_ready %>%
+  group_by(Tiempo) %>%
+  slice_max(order_by = abs(NES), n = 5) %>%
+  select(Tiempo, pathway, NES, pval, padj) %>%
+  mutate(pathway = gsub("HALLMARK_", "", pathway)) %>%
+  arrange(Tiempo, desc(abs(NES)))
+
+# Crear una tabla 
+tabla_relevante %>%
+  kbl(caption = "Top rutas con mayor Enriquecimiento por Punto Temporal",
+      digits = 3, align = "l") %>%
+  kable_classic(full_width = F, html_font = "Arial") %>%
+  column_spec(3, bold = T, color = ifelse(tabla_relevante$NES > 0, "red", "blue"))
+```
+```{r}
+# Preparación de datos 
+# Usamos un filtro de p-valor nominal < 0.05 para visualizar más tendencias 
+df_visualizacion <- gsea_full_ready %>%
+  filter(pval < 0.05) %>% 
+  mutate(
+    # Limpiamos el nombre de la ruta para que sea más legible
+    pathway = gsub("HALLMARK_", "", pathway),
+    pathway = gsub("_", " ", pathway),
+    # Aseguramos que el Tiempo ordenado
+    Tiempo = factor(Tiempo, levels = c("0h", "4h", "24h", "48h", "72h"))
+  )
+
+# Gráfico de Burbujas 
+grafico_gsea_temporal <- ggplot(df_visualizacion, aes(x = Tiempo, y = fct_reorder(pathway, NES), size = -log10(pval), color = NES)) +
+  # Añadimos líneas de fondo para guiar la vista
+  geom_hline(yintercept = seq_along(unique(df_visualizacion$pathway)), color = "grey95") +
+  geom_point(alpha = 0.8) +
+  scale_color_gradient2(
+    low = "#377EB8", 
+    mid = "white", 
+    high = "#E41A1C", 
+    midpoint = 0, 
+    name = "NES"
+  ) +
+  # El tamaño representa la significancia nominal
+  scale_size_continuous(range = c(3, 10), name = "-log10(p-value)") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 10, face = "bold"),
+    axis.text.y = element_text(size = 9),
+    panel.grid.minor = element_blank(),
+    legend.position = "right",
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11)
+  ) +
+  labs(
+    title = "Evolución Temporal de Rutas Hallmark (GSEA)",
+    subtitle = "NES > 0: Enriquecido en línea High | NES < 0: Enriquecido en línea Low",
+    x = "Punto Temporal",
+    y = "Rutas Metabólicas"
+  )
+
+print(grafico_gsea_temporal)
+
+ggsave("GSEA_Hallmark_Temporal_Completo.png", grafico_gsea_temporal, width = 12, height = 10, dpi = 300)
+```
+```{r}
+
+write.csv(tabla_relevante, "Tabla_GESEA.csv", row.names = FALSE)
+```
+
+
+
+
+
+
+
+
+
